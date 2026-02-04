@@ -1,0 +1,280 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Xml.Linq;
+
+namespace KcdLocRip
+{
+    internal class Program
+    {
+        static void Main(string[] args)
+        {
+            // Hard-coded mods root
+            var modsRoot = @"C:\kcd mod drop";
+            if (!Directory.Exists(modsRoot))
+            {
+                Console.WriteLine($"Mods root does not exist: {modsRoot}");
+                Console.WriteLine("Press any key to exit.");
+                Console.ReadKey();
+                return;
+            }
+
+            Console.WriteLine("=== KCD2 English_xml Merger (text__perkmerge.xml) ===");
+            Console.WriteLine($"Using mods root: {modsRoot}");
+
+            // Working folder inside modsRoot (renamed from Loc_Work)
+            var workRoot = Path.Combine(modsRoot, "Merged Localization");
+            Directory.CreateDirectory(workRoot);
+
+            var extractedRoot = Path.Combine(workRoot, "ExtractedXml");
+            var mergedRoot = Path.Combine(workRoot, "MergedXml", "English_xml");
+
+            if (Directory.Exists(extractedRoot)) Directory.Delete(extractedRoot, true);
+            if (Directory.Exists(Path.Combine(workRoot, "MergedXml"))) Directory.Delete(Path.Combine(workRoot, "MergedXml"), true);
+
+            Directory.CreateDirectory(extractedRoot);
+            Directory.CreateDirectory(mergedRoot);
+
+            Console.WriteLine("Collecting mod folders...");
+            var modDirs = Directory.GetDirectories(modsRoot); // only top-level mod folders
+
+            // Find paks inside each mod folder
+            var pakFiles = new List<string>();
+            foreach (var modDir in modDirs)
+            {
+                // Example: modDir\Data\*.pak
+                var dataDir = Path.Combine(modDir, "Data");
+                if (Directory.Exists(dataDir))
+                {
+                    pakFiles.AddRange(Directory.GetFiles(dataDir, "*.pak", SearchOption.AllDirectories));
+                }
+
+                // Example: modDir\localization\English_xml.pak
+                var locPak = Path.Combine(modDir, "localization", "English_xml.pak");
+                if (File.Exists(locPak))
+                {
+                    pakFiles.Add(locPak);
+                }
+            }
+
+            // Remove duplicates
+            pakFiles = pakFiles.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+            Console.WriteLine("PAKs found:");
+            foreach (var p in pakFiles)
+            {
+                Console.WriteLine("  " + p);
+            }
+            Console.WriteLine($"Found {pakFiles.Count} .pak files to scan for XML.");
+
+            Console.WriteLine("Extracting XML from paks...");
+            ExtractEnglishXmlFromPaks(pakFiles, extractedRoot, modsRoot);
+
+            Console.WriteLine("Merging extracted XML into text__perkmerge.xml...");
+            MergeIntoSingleTextFile(extractedRoot, mergedRoot);
+
+            var outPak = Path.Combine(workRoot, "English_xml.pak");
+            Console.WriteLine($"Packing merged English_xml into: {outPak}");
+            PackMergedXml(mergedRoot, outPak);
+
+            Console.WriteLine("Done. Press any key to exit.");
+            Console.ReadKey();
+        }
+
+        static void ExtractEnglishXmlFromPaks(List<string> pakFiles, string extractedRoot, string modsRoot)
+        {
+            foreach (var pakPath in pakFiles)
+            {
+                try
+                {
+                    var modFolder = GetTopModFolder(modsRoot, pakPath);
+                    var modName = Path.GetFileName(modFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+                    Console.WriteLine($"[SCAN] {pakPath}");
+
+                    using var archive = ZipFile.OpenRead(pakPath);
+
+                    int foundInThisPak = 0;
+
+                    foreach (var entry in archive.Entries)
+                    {
+                        var fullNameRaw = entry.FullName;
+                        var fullName = fullNameRaw.Replace("\\", "/");
+
+                        // Log XML entries so we can see what's inside
+                        if (fullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.WriteLine($"    xml entry: {fullName}");
+                        }
+
+                        // For these perk mods, XML is at root or under Libs/Tables/..., so grab any .xml
+                        if (!fullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        foundInThisPak++;
+
+                        var relativeName = Path.GetFileName(fullName);
+                        var outDir = Path.Combine(extractedRoot, modName, "English_xml");
+                        var outPath = Path.Combine(outDir, relativeName);
+
+                        Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+
+                        using var entryStream = entry.Open();
+                        using var outStream = File.Create(outPath);
+                        entryStream.CopyTo(outStream);
+                    }
+
+                    Console.WriteLine($"    -> {foundInThisPak} XML entries extracted from this pak.");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Error extracting from {pakPath}: {ex.Message}");
+                }
+            }
+        }
+
+        static string GetTopModFolder(string modsRoot, string filePath)
+        {
+            var rootFull = Path.GetFullPath(modsRoot);
+            var fileFull = Path.GetFullPath(filePath);
+
+            var dir = Path.GetDirectoryName(fileFull)!;
+
+            while (!string.Equals(dir, rootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                var parent = Path.GetDirectoryName(dir);
+                if (parent == null || string.Equals(parent, rootFull, StringComparison.OrdinalIgnoreCase))
+                    return dir;
+
+                dir = parent;
+            }
+
+            return dir;
+        }
+
+        /// <summary>
+        /// Reads all extracted XML, picks out localization-style Table/Row/Cell,
+        /// and merges everything into a single text__perkmerge.xml in mergedRoot.
+        /// </summary>
+        static void MergeIntoSingleTextFile(string extractedRoot, string mergedRoot)
+        {
+            // key -> text
+            var keyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            var xmlFiles = Directory.GetFiles(extractedRoot, "*.xml", SearchOption.AllDirectories);
+            Console.WriteLine($"[MERGE] Found {xmlFiles.Length} extracted XML files.");
+
+            foreach (var xmlPath in xmlFiles)
+            {
+                Console.WriteLine($"[MERGE] Reading {xmlPath}");
+
+                XDocument doc;
+                try
+                {
+                    doc = XDocument.Load(xmlPath);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"Failed to parse XML {xmlPath}: {ex.Message}");
+                    continue;
+                }
+
+                var root = doc.Root;
+                Console.WriteLine($"    Root element: {root?.Name}");
+
+                // Only handle standard localization tables
+                // <Table><Row><Cell>key</Cell><Cell>text</Cell>...</Row>...</Table>
+                if (root == null || !string.Equals(root.Name.LocalName, "Table", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var rows = root.Elements("Row");
+                int rowCount = 0;
+
+                foreach (var row in rows)
+                {
+                    var cells = row.Elements("Cell").ToList();
+                    if (cells.Count < 2)
+                        continue;
+
+                    var key = cells[0].Value?.Trim();
+                    if (string.IsNullOrEmpty(key))
+                        continue;
+
+                    var text = cells[1].Value ?? string.Empty;
+
+                    // Later files overwrite earlier ones for same key
+                    keyMap[key] = text;
+                    rowCount++;
+                }
+
+                Console.WriteLine($"    Parsed {rowCount} rows from {xmlPath}");
+            }
+
+            Directory.CreateDirectory(mergedRoot);
+
+            // Write ONE big text__perkmerge.xml in Table/Row/Cell format
+            var table = new XElement("Table");
+
+            foreach (var pair in keyMap)
+            {
+                var id = pair.Key;
+                var text = pair.Value ?? string.Empty;
+
+                var row = new XElement("Row",
+                    new XElement("Cell", id),
+                    new XElement("Cell", text),
+                    new XElement("Cell", text) // duplicate as fallback
+                );
+
+                table.Add(row);
+            }
+
+            var mergedDoc = new XDocument(table);
+
+            // IMPORTANT: file name must be text__<modid>.xml, where <modid> matches your mod.manifest
+            var outFileName = "text__perkmerge.xml"; // change "perkmerge" if your modid is different
+            var outPath = Path.Combine(mergedRoot, outFileName);
+
+            mergedDoc.Save(outPath);
+            Console.WriteLine($"[MERGE] Wrote {keyMap.Count} rows to {outPath}");
+        }
+
+        static void PackMergedXml(string mergedRoot, string outPakPath)
+        {
+            if (!Directory.Exists(mergedRoot))
+            {
+                Console.WriteLine($"Merged root does not exist, nothing to pack: {mergedRoot}");
+                return;
+            }
+
+            var files = Directory.GetFiles(mergedRoot, "*", SearchOption.AllDirectories);
+            if (files.Length == 0)
+            {
+                Console.WriteLine("No merged XML files found, skipping pack.");
+                return;
+            }
+
+            if (File.Exists(outPakPath))
+                File.Delete(outPakPath);
+
+            using var archive = ZipFile.Open(outPakPath, ZipArchiveMode.Create);
+
+            foreach (var file in files)
+            {
+                var relative = Path.GetRelativePath(mergedRoot, file)
+                    .Replace("\\", "/");
+
+                // Put the XML directly at pak root (match working mods)
+                var entryName = relative;
+
+                archive.CreateEntryFromFile(file, entryName, CompressionLevel.Optimal);
+            }
+
+            Console.WriteLine($"Packed {files.Length} files into {outPakPath}");
+        }
+    }
+}

@@ -1,0 +1,334 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <filesystem>
+#include <fstream>
+#include <windows.h>
+#include <shlobj_core.h>  // SHGetKnownFolderPath
+#include <knownfolders.h> // FOLDERID_Desktop
+
+namespace fs = std::filesystem;
+
+// Tool info
+const std::string TOOL_NAME = "KCD2 Mod Bundler";
+const std::string TOOL_VERSION = "1.0.0";
+
+// Folder names under Desktop
+const std::string BUNDLES_ROOT_FOLDER = "KCD2 Mod Bundles";
+
+// This will be the actual MOD FOLDER name AND <modid> in mod.manifest.
+// Keep it lowercase, no spaces, no numbers ideally.
+const std::string OUTPUT_MOD_FOLDER = "mergedmods";
+
+const std::string OUTPUT_DATA_DIR = "Data";
+// Mods typically use 'localization' (lowercase) at mod root
+const std::string OUTPUT_LOC_DIR = "localization";
+
+// Name of the actual KCD2 manifest file
+const std::string OUTPUT_MANIFEST_NAME = "mod.manifest";
+
+// Helper to get the current user's Desktop folder as fs::path
+fs::path get_desktop_folder()
+{
+    PWSTR desktopPath = nullptr;
+    HRESULT hr = SHGetKnownFolderPath(FOLDERID_Desktop, 0, NULL, &desktopPath);
+    if (FAILED(hr) || desktopPath == nullptr)
+    {
+        std::cerr << "Failed to get Desktop folder, HRESULT=0x"
+            << std::hex << hr << "\n";
+        return {};
+    }
+
+    fs::path result = fs::path(desktopPath);
+    CoTaskMemFree(desktopPath);
+    return result;
+}
+
+int main(int argc, char* argv[])
+{
+    std::cout << TOOL_NAME << " v" << TOOL_VERSION << "\n";
+    std::cout << "----------------------------------------\n";
+
+    // Help flag
+    if (argc >= 2)
+    {
+        std::string arg1 = argv[1];
+        if (arg1 == "-h" || arg1 == "--help")
+        {
+            std::cout << "Usage:\n";
+            std::cout << "  ModBundler.exe <mods_root_folder>\n\n";
+            std::cout << "Example:\n";
+            std::cout << "  ModBundler.exe \"C:\\kcd mod drop\"\n\n";
+            std::cout << "Description:\n";
+            std::cout << "  Reads all mods from <mods_root_folder>,\n";
+            std::cout << "  merges their Data .pak files,\n";
+            std::cout << "  inserts a merged localization pak from 'Merged Localization',\n";
+            std::cout << "  and writes a single merged mod to:\n";
+            std::cout << "    Desktop\\" << BUNDLES_ROOT_FOLDER << "\\" << OUTPUT_MOD_FOLDER << "\n";
+            return 0;
+        }
+    }
+
+    // Determine modsRoot:
+    // - If user passed an argument, use that.
+    // - If no argument, default to C:\kcd mod drop so double-click works.
+    fs::path modsRoot;
+
+    if (argc >= 2)
+    {
+        std::string arg1 = argv[1];
+        if (arg1 == "-h" || arg1 == "--help")
+        {
+            std::cout << "Usage:\n";
+            std::cout << "  ModBundler.exe <mods_root_folder>\n\n";
+            std::cout << "Example:\n";
+            std::cout << "  ModBundler.exe \"C:\\kcd mod drop\"\n\n";
+            std::cout << "Description:\n";
+            std::cout << "  Reads all mods from <mods_root_folder>,\n";
+            std::cout << "  merges their Data .pak files,\n";
+            std::cout << "  inserts a merged localization pak from 'Merged Localization',\n";
+            std::cout << "  and writes a single merged mod to:\n";
+            std::cout << "    Desktop\\" << BUNDLES_ROOT_FOLDER << "\\" << OUTPUT_MOD_FOLDER << "\n";
+            return 0;
+        }
+        else
+        {
+            modsRoot = arg1;  // user-specified mods folder
+        }
+    }
+    else
+    {
+        // No argument given: use default drop folder
+        modsRoot = "C:\\kcd mod drop";
+        std::cout << "No mods_root_folder argument given. Using default:\n  "
+            << modsRoot << "\n";
+    }
+
+    // Validate modsRoot
+    if (!fs::exists(modsRoot) || !fs::is_directory(modsRoot))
+    {
+        std::cerr << "ERROR: Invalid mods root folder: " << modsRoot << "\n";
+        return 1;
+    }
+
+    // Collect each immediate subdirectory under modsRoot as an "outer" mod folder
+    std::vector<fs::path> outerModFolders;
+    for (const auto& entry : fs::directory_iterator(modsRoot))
+    {
+        if (entry.is_directory())
+        {
+            outerModFolders.push_back(entry.path());
+        }
+    }
+
+    if (outerModFolders.empty())
+    {
+        std::cerr << "ERROR: No mod folders found under: " << modsRoot << "\n";
+        return 1;
+    }
+
+    // Resolve mod roots:
+    // - If the outer folder itself has Data, use it directly.
+    // - Otherwise, fall back to the first inner subfolder (Nexus style).
+    std::vector<fs::path> modRoots;
+    for (const auto& outer : outerModFolders)
+    {
+        fs::path chosenRoot;
+
+        // Case 1: outer itself looks like a mod root (has Data)
+        {
+            fs::path outerData = outer / "Data";
+            if (fs::exists(outerData) && fs::is_directory(outerData))
+            {
+                chosenRoot = outer;
+            }
+        }
+
+        // Case 2: otherwise, fall back to first inner folder
+        if (chosenRoot.empty())
+        {
+            for (const auto& entry : fs::directory_iterator(outer))
+            {
+                if (entry.is_directory())
+                {
+                    chosenRoot = entry.path();
+                    break;
+                }
+            }
+        }
+
+        if (chosenRoot.empty())
+        {
+            std::cerr << "WARNING: No valid mod root inside: " << outer << "\n";
+            continue;
+        }
+
+        modRoots.push_back(chosenRoot);
+    }
+
+    if (modRoots.empty())
+    {
+        std::cerr << "ERROR: No valid mod folders found.\n";
+        return 1;
+    }
+
+    // Determine output root:
+    // Desktop\KCD2 Mod Bundles\mergedmods
+    fs::path desktop = get_desktop_folder();
+    if (desktop.empty())
+    {
+        std::cerr << "ERROR: Cannot determine Desktop folder; aborting.\n";
+        return 1;
+    }
+
+    fs::path outputRoot = desktop / BUNDLES_ROOT_FOLDER / OUTPUT_MOD_FOLDER;
+    fs::path outputData = outputRoot / OUTPUT_DATA_DIR;
+    fs::path outputLoc = outputRoot / OUTPUT_LOC_DIR;
+
+    if (fs::exists(outputRoot))
+    {
+        std::cout << "NOTE: Existing merged mod folder found at:\n  "
+            << outputRoot << "\n";
+        std::cout << "      Existing files may be overwritten.\n";
+    }
+
+    try
+    {
+        fs::create_directories(outputData);
+        fs::create_directories(outputLoc);
+    }
+    catch (const fs::filesystem_error& e)
+    {
+        std::cerr << "ERROR: Failed to create output folders: " << e.what() << "\n";
+        return 1;
+    }
+
+    // Always generate a proper KCD2 mod.manifest for the merged mod
+    {
+        fs::path manifestDestPath = outputRoot / OUTPUT_MANIFEST_NAME;
+
+        try
+        {
+            std::ofstream out(manifestDestPath, std::ios::trunc);
+            if (out)
+            {
+                // <modid> must match OUTPUT_MOD_FOLDER
+                out <<
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<kcd_mod>\n"
+                    "  <info>\n"
+                    "    <name>" << OUTPUT_MOD_FOLDER << "</name>\n"
+                    "    <modid>" << OUTPUT_MOD_FOLDER << "</modid>\n"
+                    "    <description>Merged mods (Data + localization)</description>\n"
+                    "    <author>MergedByTool</author>\n"
+                    "    <version>1.0</version>\n"
+                    "    <created_on>2026-02-01T00:00:00Z</created_on>\n"
+                    "  </info>\n"
+                    "</kcd_mod>\n";
+
+                out.close();
+                std::cout << "Generated KCD2 mod.manifest at "
+                    << manifestDestPath << "\n";
+            }
+            else
+            {
+                std::cerr << "ERROR: Failed to create mod.manifest at "
+                    << manifestDestPath << "\n";
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "ERROR: generating mod.manifest: " << e.what() << "\n";
+        }
+    }
+
+    // For each inner mod root, grab Data paks only
+    for (const auto& modRoot : modRoots)
+    {
+        std::cout << "\nProcessing mod: " << modRoot << "\n";
+
+        // Data paks
+        fs::path modDataDir = modRoot / "Data";
+
+        if (!fs::exists(modDataDir) || !fs::is_directory(modDataDir))
+        {
+            std::cerr << "  WARNING: No Data folder for mod (expected "
+                << modDataDir << ")\n";
+        }
+        else
+        {
+            try
+            {
+                for (const auto& entry : fs::directory_iterator(modDataDir))
+                {
+                    if (!entry.is_regular_file())
+                        continue;
+
+                    fs::path src = entry.path();
+                    if (src.extension() == ".pak")
+                    {
+                        fs::path dest = outputData / src.filename();
+
+                        try
+                        {
+                            fs::copy_file(
+                                src,
+                                dest,
+                                fs::copy_options::overwrite_existing
+                            );
+                            std::cout << "  DATA: " << src.filename().string()
+                                << " -> " << dest << "\n";
+                        }
+                        catch (const fs::filesystem_error& e)
+                        {
+                            std::cerr << "  ERROR: copying DATA file "
+                                << src << ": " << e.what() << "\n";
+                        }
+                    }
+                }
+            }
+            catch (const fs::filesystem_error& e)
+            {
+                std::cerr << "  ERROR: reading Data folder "
+                    << modDataDir << ": " << e.what() << "\n";
+            }
+        }
+    }
+
+    // Copy merged localization pak from C# tool (if it exists)
+    try
+    {
+        // C# tool writes to C:\kcd mod drop\Merged Localization\English_xml.pak
+        fs::path mergedLocPak = modsRoot / "Merged Localization" / "English_xml.pak";
+        if (fs::exists(mergedLocPak))
+        {
+            fs::create_directories(outputLoc);
+            fs::path dest = outputLoc / "English_xml.pak";
+
+            fs::copy_file(
+                mergedLocPak,
+                dest,
+                fs::copy_options::overwrite_existing
+            );
+
+            std::cout << "\n  LOC MERGED: " << mergedLocPak << " -> " << dest << "\n";
+        }
+        else
+        {
+            std::cout << "\n  INFO: No merged English_xml.pak found at "
+                << mergedLocPak << "\n";
+        }
+    }
+    catch (const fs::filesystem_error& e)
+    {
+        std::cerr << "  ERROR: copying merged localization pak: "
+            << e.what() << "\n";
+    }
+
+    std::cout << "\n=============================\n";
+    std::cout << "Done.\n";
+    std::cout << "Merged mod folder:\n  " << outputRoot << "\n";
+    std::cout << "Zip the '" << OUTPUT_MOD_FOLDER
+        << "' folder and install it via Vortex / your mod manager.\n";
+    return 0;
+}
